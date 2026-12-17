@@ -1,0 +1,16 @@
+# PyInstaller build output
+build/
+build-*/
+dist/
+
+# Test / captured raw frames
+raw/
+*.raw
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Debug leftovers
+*.b64
+test_pull.py

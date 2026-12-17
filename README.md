@@ -1,0 +1,68 @@
+# bananaos-pocket-shot
+
+通过 SSH 连接 BananaOS 双屏掌机（Anbernic RG DS Plus，aarch64），实时抓取上下两块屏幕，合并成一张纵向拼接的 PNG，保存到本机 `Pictures\pocket` 目录。
+
+提供两个版本：
+
+- **GUI 版** `pocket_shot_gui.py`：带界面，可截图、预览、上下屏互换、打开保存目录。
+- **命令行版** `pocket_shot.py`：循环截图，回车再拍，`q` 退出。
+
+## 工作原理
+
+1. 本机通过 SSH（paramiko）登录掌机，把内嵌的设备端脚本推送到 `/tmp/pocket-shot-device.py`。
+2. 设备端读取 `/sys/kernel/debug/dri/0/state`，解析活跃平面（plane）对应的 DRM 帧缓冲，调用 `libdrm` 导出 dma-buf，`mmap` 读出原始 BGRA 像素。
+3. 本机经 SFTP 拉回原始帧，按头信息解码为 RGB，上屏在上、下屏在下纵向拼接，时间戳命名存盘。
+
+### 屏幕映射（DSI 端口）
+
+| Video Port | Connector | 面板 |
+| --- | --- | --- |
+| `video_port1` | DSI-2 | 上屏（top） |
+| `video_port0` | DSI-1 | 下屏（bottom） |
+
+若个别界面上下方向相反，GUI 版勾选「上下屏互换」即可。
+
+## 文件说明
+
+| 文件 | 说明 |
+| --- | --- |
+| `pocket_shot_gui.py` | GUI 主程序（Tkinter），采集在后台线程执行 |
+| `pocket_shot.py` | 命令行循环截图版 |
+| `device_shot.py` | 设备端 DRM 抓帧脚本（独立副本，与内嵌逻辑一致） |
+| `requirements.txt` | 运行依赖 |
+
+## 环境要求
+
+- 本机：Windows + Python 3.12+（依赖 `paramiko`、`numpy`、`Pillow`，`tkinter` 为标准库）。
+- 掌机：BananaOS，已开启 SSH，本机持有对应私钥；设备端仅需 `python3` 与系统 `libdrm`。
+
+## 从源码运行
+
+```bash
+pip install -r requirements.txt
+
+# GUI 版
+python pocket_shot_gui.py
+
+# 命令行版
+python pocket_shot.py
+```
+
+默认连接配置（可在界面或源码顶部修改）：
+
+- 主机 `192.168.1.58`，用户 `root`，端口 `22`
+- SSH 密钥 `~/.ssh/banana_rgds_id_rsa`
+- 保存目录 `~/Pictures/pocket`
+
+## 打包为 Windows exe（无控制台 GUI）
+
+```bash
+pip install pyinstaller
+pyinstaller --onefile --windowed --name PocketShot-GUI pocket_shot_gui.py
+```
+
+产物位于 `dist/PocketShot-GUI.exe`。
+
+## 原始帧格式
+
+设备端写出的 `.raw`：24 字节头 `<IIIIII`（width, height, pitch, bpp, depth, len），其后为像素数据；32bpp 时为小端 BGRA，pitch 为字节数，解码时按 `pitch // 4` 取列。
