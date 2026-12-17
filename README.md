@@ -63,6 +63,14 @@ pyinstaller --onefile --windowed --name PocketShot-GUI pocket_shot_gui.py
 
 产物位于 `dist/PocketShot-GUI.exe`。
 
-## 原始帧格式
+## 传输与性能
 
-设备端写出的 `.raw`：24 字节头 `<IIIIII`（width, height, pitch, bpp, depth, len），其后为像素数据；32bpp 时为小端 BGRA，pitch 为字节数，解码时按 `pitch // 4` 取列。
+掌机 SSH 通道带宽较低（约 0.14 MB/s），因此：
+
+- 设备端抓帧后用 `zlib` 压缩像素数据，单条 `exec` 通道回传；首行 JSON 头记录每帧的 `tag / w / h / pitch / bpp / depth / clen`，其后按 `clen` 长度分帧发送压缩块。
+- 本地解压后解码为 RGB 并纵向拼接；SSH 连接在多次截图间复用，断线自动重连。
+- 实测两屏压缩后约几十～几百 KB，整次截图约 1～1.5 秒（原先未压缩直传 6MB 需 20 秒以上）。
+
+## 帧格式（解码侧）
+
+32bpp 原始像素为小端 BGRA，`pitch` 为字节数，解码时按 `pitch // 4` 取列，再 `BGRA → RGB`；16bpp 按 RGB565 解析。

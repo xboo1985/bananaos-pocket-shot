@@ -2,11 +2,15 @@
 # PocketShot GUI: capture the handheld's two screens over SSH, merge them into
 # one PNG and save to Pictures\pocket. Top panel = Video Port1/DSI-2,
 # bottom panel = Video Port0/DSI-1.
+#
+# Speed notes: the handheld SSH channel is slow (~0.14 MB/s), so the device
+# compresses each frame with zlib before sending; frames arrive as length-framed
+# blobs over a single exec channel. The SSH client is reused between shots.
 import os
-import struct
 import sys
 import json
 import time
+import zlib
 import threading
 import subprocess
 import tkinter as tk
@@ -16,7 +20,7 @@ import paramiko
 import numpy as np
 from PIL import Image, ImageTk
 
-REMOTE_SCRIPT = "/tmp/pocket-shot-device.py"
+REMOTE_SCRIPT = "/tmp/pocket-shot-device-v2.py"
 
 DEFAULTS = dict(
     host="192.168.1.58",
@@ -26,34 +30,27 @@ DEFAULTS = dict(
     outdir=os.path.join(os.path.expanduser("~"), "Pictures", "pocket"),
 )
 
-# Runs on the handheld. Read the two active DRM framebuffers, dump raw pixels.
-# Raw header: <IIIIII = width, height, pitch, bpp, depth, len(pixels).
+# Runs on the handheld. Read active DRM framebuffers, zlib-compress the pixel
+# data, then emit a JSON header line followed by one compressed blob per frame.
+# Frame fields: tag, w, h, pitch, bpp, depth, clen (compressed blob length).
 DEVICE_SCRIPT = r'''
-import ctypes, os, re, struct, mmap, json
-
+import ctypes, os, re, mmap, json, zlib, time, sys
 d = ctypes.CDLL("libdrm.so.2")
-
 d.drmModeGetFB.restype = ctypes.c_void_p
 d.drmModeGetFB.argtypes = [ctypes.c_int, ctypes.c_uint32]
 d.drmPrimeHandleToFD.restype = ctypes.c_int
 d.drmPrimeHandleToFD.argtypes = [ctypes.c_int, ctypes.c_uint32,
                                  ctypes.c_uint32, ctypes.POINTER(ctypes.c_int)]
-
-def u32(ptr, off):
-    return ctypes.c_uint32.from_address(ptr + off).value
-
+def u32(p, o):
+    return ctypes.c_uint32.from_address(p + o).value
 def main():
+    t0 = time.time()
     fd = os.open("/dev/dri/card0", os.O_RDWR)
     state = open("/sys/kernel/debug/dri/0/state").read()
     planes = re.findall(r"plane\[\d+\]:\s*\S+\n\s*crtc=(\S+)\n\s*fb=(\d+)", state)
-    active = [(port, int(fb)) for port, fb in planes
-              if int(fb) != 0 and port != "(null)"]
-
-    outdir = "/tmp/pocket-shot"
-    os.makedirs(outdir, exist_ok=True)
-
-    results = []
-    for idx, (port, fb_id) in enumerate(active):
+    active = [(p, int(f)) for p, f in planes if int(f) != 0 and p != "(null)"]
+    frames, blobs = [], []
+    for port, fb_id in active:
         fb = d.drmModeGetFB(fd, fb_id)
         if not fb:
             continue
@@ -65,31 +62,40 @@ def main():
             continue
         size = pitch * h
         mm = mmap.mmap(pfd.value, size, prot=mmap.PROT_READ, flags=mmap.MAP_PRIVATE)
-        pix = mm[:size]
-        mm.close()
-        os.close(pfd.value)
+        pix = mm[:size]; mm.close(); os.close(pfd.value)
         tag = "top" if port == "video_port1" else "bottom"
-        out = f"{outdir}/{tag}.raw"
-        with open(out, "wb") as f:
-            f.write(struct.pack("<IIIIII", w, h, pitch, bpp, depth, len(pix)))
-            f.write(pix)
-        results.append({"tag": tag, "port": port, "w": w, "h": h,
-                        "pitch": pitch, "bpp": bpp, "file": out})
-
+        comp = zlib.compress(pix, 6)
+        frames.append({"tag": tag, "w": w, "h": h, "pitch": pitch,
+                       "bpp": bpp, "depth": depth, "clen": len(comp)})
+        blobs.append(comp)
     os.close(fd)
-    print(json.dumps(results))
-
+    out = sys.stdout.buffer
+    out.write(json.dumps({"elapsed": round(time.time() - t0, 4),
+                          "frames": frames}).encode() + b"\n")
+    for b in blobs:
+        out.write(b)
+    out.flush()
 if __name__ == "__main__":
     main()
 '''
 
 
-def decode_raw(raw):
-    w, h, pitch, bpp, depth, ln = struct.unpack("<IIIIII", raw[:24])
-    pix = raw[24:24 + ln]
+def read_exact(f, n):
+    chunks, left = [], n
+    while left > 0:
+        c = f.read(left)
+        if not c:
+            break
+        chunks.append(c)
+        left -= len(c)
+    return b"".join(chunks)
+
+
+def decode_frame(fr, pix):
+    w, h, pitch, bpp = fr["w"], fr["h"], fr["pitch"], fr["bpp"]
     if bpp == 32:
         arr = np.frombuffer(pix, dtype=np.uint8).reshape(h, pitch // 4, 4)[:, :w, :]
-        rgb = arr[..., [2, 1, 0]]
+        rgb = arr[..., [2, 1, 0]]  # BGRA -> RGB
     elif bpp == 16:
         arr = np.frombuffer(pix, dtype=np.uint16).reshape(h, pitch // 2)[:, :w]
         r = ((arr >> 11) & 0x1f) << 3
@@ -98,45 +104,61 @@ def decode_raw(raw):
         rgb = np.stack([r, g, b], axis=-1).astype(np.uint8)
     else:
         raise ValueError(f"unsupported bpp={bpp}")
-    return Image.fromarray(rgb, "RGB"), (w, h)
+    return Image.fromarray(rgb, "RGB")
 
 
-def do_capture(cfg, swap):
-    if not os.path.exists(cfg["key"]):
-        raise FileNotFoundError(f"SSH key not found: {cfg['key']}")
-    os.makedirs(cfg["outdir"], exist_ok=True)
+def _active(ssh):
+    if ssh is None:
+        return False
+    t = ssh.get_transport()
+    return t is not None and t.is_active()
 
+
+def ensure_ssh(cfg, ssh):
+    if _active(ssh):
+        return ssh
     ssh = paramiko.SSHClient()
     ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     ssh.connect(cfg["host"], port=cfg["port"], username=cfg["user"],
                 key_filename=cfg["key"], timeout=10)
+    return ssh
 
+
+def capture(cfg, swap, ssh):
+    """Capture one shot. Reuses `ssh`; returns (path, image, err, ssh, elapsed)."""
+    if not os.path.exists(cfg["key"]):
+        raise FileNotFoundError(f"SSH key not found: {cfg['key']}")
+    os.makedirs(cfg["outdir"], exist_ok=True)
+
+    t0 = time.perf_counter()
+    ssh = ensure_ssh(cfg, ssh)
     sftp = ssh.open_sftp()
-    with sftp.open(REMOTE_SCRIPT, "w") as f:
-        f.write(DEVICE_SCRIPT)
+    try:
+        sftp.stat(REMOTE_SCRIPT)
+    except IOError:
+        with sftp.open(REMOTE_SCRIPT, "w") as f:
+            f.write(DEVICE_SCRIPT)
 
-    _, stdout, stderr = ssh.exec_command(f"python3 {REMOTE_SCRIPT}")
-    out = stdout.read().decode().strip()
-    err = stderr.read().decode().strip()
-    meta = json.loads(out) if out else []
-    if not meta:
-        raise RuntimeError("No frame returned by the handheld")
+    _, so, se = ssh.exec_command(f"python3 {REMOTE_SCRIPT}")
+    hdr_line = so.readline()
+    if not hdr_line:
+        raise RuntimeError("No response from the handheld")
+    meta = json.loads(hdr_line)
+    if not meta.get("frames"):
+        raise RuntimeError("No active screen")
 
     tagged = {}
-    for item in meta:
-        with sftp.open(item["file"], "rb") as f:
-            raw = f.read()
-        tagged[item["tag"]] = decode_raw(raw)[0]
-
+    for fr in meta["frames"]:
+        comp = read_exact(so, fr["clen"])
+        pix = zlib.decompress(comp)
+        tagged[fr["tag"]] = decode_frame(fr, pix)
+    err = se.read().decode().strip()
     sftp.close()
-    ssh.close()
 
     order = ["top", "bottom"]
     if swap:
         order = ["bottom", "top"]
     imgs = [tagged[t] for t in order if t in tagged]
-    if not imgs:
-        raise RuntimeError("No active screen")
 
     W = max(im.width for im in imgs)
     H = sum(im.height for im in imgs)
@@ -148,7 +170,7 @@ def do_capture(cfg, swap):
 
     path = os.path.join(cfg["outdir"], f"pocket-{time.strftime('%Y%m%d-%H%M%S')}.png")
     merged.save(path, "PNG")
-    return path, merged, err
+    return path, merged, err, ssh, time.perf_counter() - t0
 
 
 class App(tk.Tk):
@@ -158,9 +180,10 @@ class App(tk.Tk):
         self.resizable(False, False)
         self.last_path = None
         self._photo = None
+        self.ssh = None
+        self.queue = []
 
         self.cfg = dict(DEFAULTS)
-        self.queue = []
 
         frm = ttk.Frame(self, padding=10)
         frm.grid(sticky="nsew")
@@ -223,19 +246,20 @@ class App(tk.Tk):
 
     def _worker(self, cfg, swap):
         try:
-            path, img, err = do_capture(cfg, swap)
-            self.queue.append(("ok", path, img, err))
+            path, img, err, self.ssh, elapsed = capture(cfg, swap, self.ssh)
+            self.queue.append(("ok", path, img, err, elapsed))
         except Exception as e:
-            self.queue.append(("err", str(e), None, ""))
+            self.ssh = None  # force reconnect next time
+            self.queue.append(("err", str(e), None, "", 0.0))
 
     def poll(self):
         if self.queue:
-            kind, a, b, err = self.queue.pop(0)
+            kind, a, b, err, elapsed = self.queue.pop(0)
             self.btn_shot.config(state="normal")
             if kind == "ok":
                 self.last_path = a
                 self.show_preview(b)
-                msg = f"已保存: {a}"
+                msg = f"已保存: {a}  （{elapsed:.1f} 秒）"
                 if err:
                     msg += f" （设备提示: {err.strip()}）"
                 self.status.config(text=msg, foreground="#0a7d28")

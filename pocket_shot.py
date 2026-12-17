@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 # Pocket Shot: connect to the handheld over SSH, capture the two screens,
 # merge top + bottom into one PNG and save it to Pictures\pocket.
+# The SSH client is reused between shots; device frames are zlib-compressed.
 import os
-import struct
 import sys
 import json
 import time
+import zlib
+
 import paramiko
 import numpy as np
 from PIL import Image
@@ -15,36 +17,28 @@ PORT = 22
 USER = "root"
 KEY = os.path.join(os.path.expanduser("~"), ".ssh", "banana_rgds_id_rsa")
 OUTDIR = os.path.join(os.path.expanduser("~"), "Pictures", "pocket")
-REMOTE_SCRIPT = "/tmp/pocket-shot-device.py"
+REMOTE_SCRIPT = "/tmp/pocket-shot-device-v2.py"
 
-# Runs on the handheld. Read the two active DRM framebuffers, dump raw pixels.
-# Raw header: <IIIIII = width, height, pitch, bpp, depth, len(pixels).
+# Runs on the handheld. Read active DRM framebuffers, zlib-compress pixels,
+# emit a JSON header line then one compressed blob per frame.
 DEVICE_SCRIPT = r'''
-import ctypes, os, re, struct, mmap, json
-
+import ctypes, os, re, mmap, json, zlib, time, sys
 d = ctypes.CDLL("libdrm.so.2")
-
 d.drmModeGetFB.restype = ctypes.c_void_p
 d.drmModeGetFB.argtypes = [ctypes.c_int, ctypes.c_uint32]
 d.drmPrimeHandleToFD.restype = ctypes.c_int
 d.drmPrimeHandleToFD.argtypes = [ctypes.c_int, ctypes.c_uint32,
                                  ctypes.c_uint32, ctypes.POINTER(ctypes.c_int)]
-
-def u32(ptr, off):
-    return ctypes.c_uint32.from_address(ptr + off).value
-
+def u32(p, o):
+    return ctypes.c_uint32.from_address(p + o).value
 def main():
+    t0 = time.time()
     fd = os.open("/dev/dri/card0", os.O_RDWR)
     state = open("/sys/kernel/debug/dri/0/state").read()
     planes = re.findall(r"plane\[\d+\]:\s*\S+\n\s*crtc=(\S+)\n\s*fb=(\d+)", state)
-    active = [(port, int(fb)) for port, fb in planes
-              if int(fb) != 0 and port != "(null)"]
-
-    outdir = "/tmp/pocket-shot"
-    os.makedirs(outdir, exist_ok=True)
-
-    results = []
-    for idx, (port, fb_id) in enumerate(active):
+    active = [(p, int(f)) for p, f in planes if int(f) != 0 and p != "(null)"]
+    frames, blobs = [], []
+    for port, fb_id in active:
         fb = d.drmModeGetFB(fd, fb_id)
         if not fb:
             continue
@@ -56,32 +50,40 @@ def main():
             continue
         size = pitch * h
         mm = mmap.mmap(pfd.value, size, prot=mmap.PROT_READ, flags=mmap.MAP_PRIVATE)
-        pix = mm[:size]
-        mm.close()
-        os.close(pfd.value)
-        # Video Port1 -> DSI-2 = top panel; Video Port0 -> DSI-1 = bottom panel
+        pix = mm[:size]; mm.close(); os.close(pfd.value)
         tag = "top" if port == "video_port1" else "bottom"
-        out = f"{outdir}/{tag}.raw"
-        with open(out, "wb") as f:
-            f.write(struct.pack("<IIIIII", w, h, pitch, bpp, depth, len(pix)))
-            f.write(pix)
-        results.append({"tag": tag, "port": port, "w": w, "h": h,
-                        "pitch": pitch, "bpp": bpp, "file": out})
-
+        comp = zlib.compress(pix, 6)
+        frames.append({"tag": tag, "w": w, "h": h, "pitch": pitch,
+                       "bpp": bpp, "depth": depth, "clen": len(comp)})
+        blobs.append(comp)
     os.close(fd)
-    print(json.dumps(results))
-
+    out = sys.stdout.buffer
+    out.write(json.dumps({"elapsed": round(time.time() - t0, 4),
+                          "frames": frames}).encode() + b"\n")
+    for b in blobs:
+        out.write(b)
+    out.flush()
 if __name__ == "__main__":
     main()
 '''
 
 
-def decode_raw(raw):
-    w, h, pitch, bpp, depth, ln = struct.unpack("<IIIIII", raw[:24])
-    pix = raw[24:24 + ln]
+def read_exact(f, n):
+    chunks, left = [], n
+    while left > 0:
+        c = f.read(left)
+        if not c:
+            break
+        chunks.append(c)
+        left -= len(c)
+    return b"".join(chunks)
+
+
+def decode_frame(fr, pix):
+    w, h, pitch, bpp = fr["w"], fr["h"], fr["pitch"], fr["bpp"]
     if bpp == 32:
         arr = np.frombuffer(pix, dtype=np.uint8).reshape(h, pitch // 4, 4)[:, :w, :]
-        rgb = arr[..., [2, 1, 0]]  # BGRA -> RGB
+        rgb = arr[..., [2, 1, 0]]
     elif bpp == 16:
         arr = np.frombuffer(pix, dtype=np.uint16).reshape(h, pitch // 2)[:, :w]
         r = ((arr >> 11) & 0x1f) << 3
@@ -89,45 +91,51 @@ def decode_raw(raw):
         b = (arr & 0x1f) << 3
         rgb = np.stack([r, g, b], axis=-1).astype(np.uint8)
     else:
-        raise ValueError(f"不支持的像素格式 bpp={bpp}")
-    return Image.fromarray(rgb, "RGB"), (w, h)
+        raise ValueError(f"unsupported bpp={bpp}")
+    return Image.fromarray(rgb, "RGB")
 
 
-def capture_once():
+def ensure_ssh(ssh):
+    if ssh is not None:
+        t = ssh.get_transport()
+        if t is not None and t.is_active():
+            return ssh
+    ssh = paramiko.SSHClient()
+    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    ssh.connect(HOST, port=PORT, username=USER, key_filename=KEY, timeout=10)
+    return ssh
+
+
+def capture_once(ssh):
     if not os.path.exists(KEY):
         raise FileNotFoundError(f"SSH key not found: {KEY}")
     os.makedirs(OUTDIR, exist_ok=True)
 
-    print(f"Connecting to {USER}@{HOST} ...")
-    ssh = paramiko.SSHClient()
-    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    ssh.connect(HOST, port=PORT, username=USER, key_filename=KEY, timeout=10)
-
+    t0 = time.perf_counter()
+    ssh = ensure_ssh(ssh)
     sftp = ssh.open_sftp()
-    with sftp.open(REMOTE_SCRIPT, "w") as f:
-        f.write(DEVICE_SCRIPT)
+    try:
+        sftp.stat(REMOTE_SCRIPT)
+    except IOError:
+        with sftp.open(REMOTE_SCRIPT, "w") as f:
+            f.write(DEVICE_SCRIPT)
 
-    print("Capturing screens ...")
     _, stdout, stderr = ssh.exec_command(f"python3 {REMOTE_SCRIPT}")
-    out = stdout.read().decode().strip()
-    err = stderr.read().decode().strip()
-    if err:
-        print("Device:", err)
-    meta = json.loads(out) if out else []
-    if not meta:
-        raise RuntimeError("No frame returned by the handheld")
+    hdr_line = stdout.readline()
+    if not hdr_line:
+        raise RuntimeError("No response from the handheld")
+    meta = json.loads(hdr_line)
+    if not meta.get("frames"):
+        raise RuntimeError("No active screen")
 
     tagged = {}
-    for item in meta:
-        with sftp.open(item["file"], "rb") as f:
-            raw = f.read()
-        img, wh = decode_raw(raw)
-        tagged[item["tag"]] = img
-
+    for fr in meta["frames"]:
+        comp = read_exact(stdout, fr["clen"])
+        pix = zlib.decompress(comp)
+        tagged[fr["tag"]] = decode_frame(fr, pix)
+    err = stderr.read().decode().strip()
     sftp.close()
-    ssh.close()
 
-    # top panel first, bottom panel second (missing panel skipped)
     imgs = [tagged.get("top"), tagged.get("bottom")]
     imgs = [im for im in imgs if im is not None]
 
@@ -142,8 +150,11 @@ def capture_once():
     stamp = time.strftime("%Y%m%d-%H%M%S")
     path = os.path.join(OUTDIR, f"pocket-{stamp}.png")
     canvas.save(path, "PNG")
-    print(f"Saved: {path}  ({W}x{H})")
-    return path
+    elapsed = time.perf_counter() - t0
+    print(f"Saved: {path}  ({W}x{H})  {elapsed:.1f}s")
+    if err:
+        print("Device:", err)
+    return path, ssh
 
 
 def main():
@@ -152,14 +163,18 @@ def main():
         sys.stderr.reconfigure(encoding="utf-8")
     except Exception:
         pass
+    ssh = None
     while True:
         try:
-            capture_once()
+            _, ssh = capture_once(ssh)
         except Exception as e:
+            ssh = None
             print(f"Failed: {e}")
         ans = input("Press Enter to shoot again, q to quit: ").strip().lower()
         if ans == "q":
             break
+    if ssh is not None:
+        ssh.close()
 
 
 if __name__ == "__main__":

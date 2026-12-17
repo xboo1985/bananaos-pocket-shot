@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-# Runs on the handheld: read the two active DRM framebuffers and dump raw pixels.
-# Output: /tmp/pocket-shot/0.raw (top screen), 1.raw (bottom screen).
-# Raw header: <IIIIII = width, height, pitch, bpp, depth, len(pixels).
-import ctypes, os, re, struct, mmap, json
+# Runs on the handheld: read active DRM framebuffers, zlib-compress the pixel
+# data, emit a JSON header line then one compressed blob per frame.
+# Header JSON: {"elapsed": seconds, "frames": [{"tag","w","h","pitch","bpp",
+#               "depth","clen"}, ...]}  followed by `clen`-byte blobs in order.
+# tag: "top" = Video Port1/DSI-2 (upper panel), "bottom" = Video Port0/DSI-1.
+import ctypes, os, re, mmap, json, zlib, time, sys
 
 d = ctypes.CDLL("libdrm.so.2")
 
@@ -12,21 +14,20 @@ d.drmPrimeHandleToFD.restype = ctypes.c_int
 d.drmPrimeHandleToFD.argtypes = [ctypes.c_int, ctypes.c_uint32,
                                  ctypes.c_uint32, ctypes.POINTER(ctypes.c_int)]
 
-def u32(ptr, off):
-    return ctypes.c_uint32.from_address(ptr + off).value
+
+def u32(p, o):
+    return ctypes.c_uint32.from_address(p + o).value
+
 
 def main():
+    t0 = time.time()
     fd = os.open("/dev/dri/card0", os.O_RDWR)
     state = open("/sys/kernel/debug/dri/0/state").read()
     planes = re.findall(r"plane\[\d+\]:\s*\S+\n\s*crtc=(\S+)\n\s*fb=(\d+)", state)
-    active = [(port, int(fb)) for port, fb in planes
-              if int(fb) != 0 and port != "(null)"]
+    active = [(p, int(f)) for p, f in planes if int(f) != 0 and p != "(null)"]
 
-    outdir = "/tmp/pocket-shot"
-    os.makedirs(outdir, exist_ok=True)
-
-    results = []
-    for idx, (port, fb_id) in enumerate(active):
+    frames, blobs = [], []
+    for port, fb_id in active:
         fb = d.drmModeGetFB(fd, fb_id)
         if not fb:
             continue
@@ -41,17 +42,20 @@ def main():
         pix = mm[:size]
         mm.close()
         os.close(pfd.value)
-        # Video Port1 -> DSI-2 = top panel; Video Port0 -> DSI-1 = bottom panel
         tag = "top" if port == "video_port1" else "bottom"
-        out = f"{outdir}/{tag}.raw"
-        with open(out, "wb") as f:
-            f.write(struct.pack("<IIIIII", w, h, pitch, bpp, depth, len(pix)))
-            f.write(pix)
-        results.append({"tag": tag, "port": port, "w": w, "h": h,
-                        "pitch": pitch, "bpp": bpp, "file": out})
+        comp = zlib.compress(pix, 6)
+        frames.append({"tag": tag, "w": w, "h": h, "pitch": pitch,
+                       "bpp": bpp, "depth": depth, "clen": len(comp)})
+        blobs.append(comp)
 
     os.close(fd)
-    print(json.dumps(results))
+    out = sys.stdout.buffer
+    out.write(json.dumps({"elapsed": round(time.time() - t0, 4),
+                          "frames": frames}).encode() + b"\n")
+    for b in blobs:
+        out.write(b)
+    out.flush()
+
 
 if __name__ == "__main__":
     main()
