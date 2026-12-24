@@ -4,7 +4,17 @@
 # Header JSON: {"elapsed": seconds, "frames": [{"tag","w","h","pitch","bpp",
 #               "depth","clen"}, ...]}  followed by `clen`-byte blobs in order.
 # tag: "top" = Video Port1/DSI-2 (upper panel), "bottom" = Video Port0/DSI-1.
-import ctypes, os, re, mmap, json, zlib, time, sys
+#
+# Note: the BananaOS boot flow does not mount debugfs, so this script mounts it
+# itself (runs as root) before reading the KMS state.
+import ctypes, os, re, mmap, json, zlib, time, sys, subprocess
+
+try:
+    if not os.path.ismount("/sys/kernel/debug"):
+        subprocess.run(["mount", "-t", "debugfs", "none",
+                        "/sys/kernel/debug"], check=False)
+except Exception:
+    pass
 
 d = ctypes.CDLL("libdrm.so.2")
 
@@ -19,14 +29,32 @@ def u32(p, o):
     return ctypes.c_uint32.from_address(p + o).value
 
 
+def read_state():
+    for p in ("/sys/kernel/debug/dri/0/state",
+              "/sys/kernel/debug/dri/display-subsystem/state"):
+        try:
+            return open(p).read()
+        except Exception:
+            pass
+    return None
+
+
 def main():
     t0 = time.time()
     fd = os.open("/dev/dri/card0", os.O_RDWR)
-    state = open("/sys/kernel/debug/dri/0/state").read()
+    state = read_state()
+    frames, blobs = [], []
+
+    if state is None:
+        os.close(fd)
+        out = sys.stdout.buffer
+        out.write(json.dumps({"error": "debugfs state unavailable"}).encode() + b"\n")
+        out.flush()
+        return
+
     planes = re.findall(r"plane\[\d+\]:\s*\S+\n\s*crtc=(\S+)\n\s*fb=(\d+)", state)
     active = [(p, int(f)) for p, f in planes if int(f) != 0 and p != "(null)"]
 
-    frames, blobs = [], []
     for port, fb_id in active:
         fb = d.drmModeGetFB(fd, fb_id)
         if not fb:

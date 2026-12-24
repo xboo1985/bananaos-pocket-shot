@@ -9,8 +9,8 @@
 
 ## 工作原理
 
-1. 本机通过 SSH（paramiko）登录掌机，把内嵌的设备端脚本推送到 `/tmp/pocket-shot-device.py`。
-2. 设备端读取 `/sys/kernel/debug/dri/0/state`，解析活跃平面（plane）对应的 DRM 帧缓冲，调用 `libdrm` 导出 dma-buf，`mmap` 读出原始 BGRA 像素。
+1. 本机通过 SSH（paramiko）登录掌机，把内嵌的设备端脚本推送到 `/tmp/pocket-shot-device-v3.py`。
+2. 设备端先以 root 身份挂载 debugfs（BananaOS 开机默认不挂载），再读取 `/sys/kernel/debug/dri/0/state`，解析活跃平面（plane）对应的 DRM 帧缓冲，调用 `libdrm` 导出 dma-buf，`mmap` 读出原始 BGRA 像素。
 3. 本机经 SFTP 拉回原始帧，按头信息解码为 RGB，上屏在上、下屏在下纵向拼接，时间戳命名存盘。
 
 ### 屏幕映射（DSI 端口）

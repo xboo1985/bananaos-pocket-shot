@@ -17,37 +17,50 @@ PORT = 22
 USER = "root"
 KEY = os.path.join(os.path.expanduser("~"), ".ssh", "banana_rgds_id_rsa")
 OUTDIR = os.path.join(os.path.expanduser("~"), "Pictures", "pocket")
-REMOTE_SCRIPT = "/tmp/pocket-shot-device-v2.py"
+REMOTE_SCRIPT = "/tmp/pocket-shot-device-v3.py"
 
-# Runs on the handheld. Read active DRM framebuffers, zlib-compress pixels,
-# emit a JSON header line then one compressed blob per frame.
+# Runs on the handheld. Mounts debugfs itself, reads active DRM framebuffers,
+# zlib-compresses pixels, emits a JSON header line then one blob per frame.
 DEVICE_SCRIPT = r'''
-import ctypes, os, re, mmap, json, zlib, time, sys
+import ctypes, os, re, mmap, json, zlib, time, sys, subprocess
+try:
+    if not os.path.ismount("/sys/kernel/debug"):
+        subprocess.run(["mount","-t","debugfs","none","/sys/kernel/debug"], check=False)
+except Exception:
+    pass
 d = ctypes.CDLL("libdrm.so.2")
 d.drmModeGetFB.restype = ctypes.c_void_p
 d.drmModeGetFB.argtypes = [ctypes.c_int, ctypes.c_uint32]
 d.drmPrimeHandleToFD.restype = ctypes.c_int
 d.drmPrimeHandleToFD.argtypes = [ctypes.c_int, ctypes.c_uint32,
                                  ctypes.c_uint32, ctypes.POINTER(ctypes.c_int)]
-def u32(p, o):
-    return ctypes.c_uint32.from_address(p + o).value
+def u32(p, o): return ctypes.c_uint32.from_address(p + o).value
+def read_state():
+    for p in ("/sys/kernel/debug/dri/0/state",
+              "/sys/kernel/debug/dri/display-subsystem/state"):
+        try: return open(p).read()
+        except Exception: pass
+    return None
 def main():
     t0 = time.time()
     fd = os.open("/dev/dri/card0", os.O_RDWR)
-    state = open("/sys/kernel/debug/dri/0/state").read()
+    state = read_state()
+    frames, blobs = [], []
+    if state is None:
+        os.close(fd)
+        out = sys.stdout.buffer
+        out.write(json.dumps({"error": "debugfs state unavailable"}).encode() + b"\n")
+        out.flush(); return
     planes = re.findall(r"plane\[\d+\]:\s*\S+\n\s*crtc=(\S+)\n\s*fb=(\d+)", state)
     active = [(p, int(f)) for p, f in planes if int(f) != 0 and p != "(null)"]
-    frames, blobs = [], []
     for port, fb_id in active:
         fb = d.drmModeGetFB(fd, fb_id)
-        if not fb:
-            continue
+        if not fb: continue
         w = u32(fb, 4); h = u32(fb, 8); pitch = u32(fb, 12)
         bpp = u32(fb, 16); depth = u32(fb, 20); handle = u32(fb, 24)
         pfd = ctypes.c_int(-1)
         r = d.drmPrimeHandleToFD(fd, handle, 0, ctypes.byref(pfd))
-        if r != 0 or pfd.value < 0:
-            continue
+        if r != 0 or pfd.value < 0: continue
         size = pitch * h
         mm = mmap.mmap(pfd.value, size, prot=mmap.PROT_READ, flags=mmap.MAP_PRIVATE)
         pix = mm[:size]; mm.close(); os.close(pfd.value)
@@ -60,8 +73,7 @@ def main():
     out = sys.stdout.buffer
     out.write(json.dumps({"elapsed": round(time.time() - t0, 4),
                           "frames": frames}).encode() + b"\n")
-    for b in blobs:
-        out.write(b)
+    for b in blobs: out.write(b)
     out.flush()
 if __name__ == "__main__":
     main()
@@ -100,10 +112,15 @@ def ensure_ssh(ssh):
         t = ssh.get_transport()
         if t is not None and t.is_active():
             return ssh
+    pkey = paramiko.RSAKey.from_private_key_file(KEY)
     ssh = paramiko.SSHClient()
     ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    ssh.connect(HOST, port=PORT, username=USER, key_filename=KEY, timeout=10)
+    ssh.connect(HOST, port=PORT, username=USER, pkey=pkey, timeout=10)
     return ssh
+
+
+def _hdr(line):
+    return line.decode("utf-8", "replace") if isinstance(line, bytes) else line
 
 
 def capture_once(ssh):
@@ -122,18 +139,20 @@ def capture_once(ssh):
 
     _, stdout, stderr = ssh.exec_command(f"python3 {REMOTE_SCRIPT}")
     hdr_line = stdout.readline()
+    err = stderr.read().decode("utf-8", "replace").strip()
     if not hdr_line:
-        raise RuntimeError("No response from the handheld")
-    meta = json.loads(hdr_line)
+        raise RuntimeError("No response from the handheld" + (f" ({err})" if err else ""))
+    meta = json.loads(_hdr(hdr_line))
+    if meta.get("error"):
+        raise RuntimeError(meta["error"] + (f" ({err})" if err else ""))
     if not meta.get("frames"):
-        raise RuntimeError("No active screen")
+        raise RuntimeError("No active screen" + (f" ({err})" if err else ""))
 
     tagged = {}
     for fr in meta["frames"]:
         comp = read_exact(stdout, fr["clen"])
         pix = zlib.decompress(comp)
         tagged[fr["tag"]] = decode_frame(fr, pix)
-    err = stderr.read().decode().strip()
     sftp.close()
 
     imgs = [tagged.get("top"), tagged.get("bottom")]
