@@ -18,6 +18,7 @@ USER = "root"
 KEY = os.path.join(os.path.expanduser("~"), ".ssh", "banana_rgds_id_rsa")
 OUTDIR = os.path.join(os.path.expanduser("~"), "Pictures", "pocket")
 REMOTE_SCRIPT = "/tmp/pocket-shot-device-v3.py"
+VERSION = "1.1.0"
 
 # Separator band drawn between the top and bottom panels in the merged image.
 SEP_PX = 6
@@ -193,6 +194,7 @@ def main():
         sys.stderr.reconfigure(encoding="utf-8")
     except Exception:
         pass
+    print(f"PocketShot v{VERSION}")
     ssh = None
     while True:
         try:

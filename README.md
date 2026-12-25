@@ -1,10 +1,12 @@
 # bananaos-pocket-shot
 
+当前版本 **v1.1.0**（版本号定义在两个脚本顶部的 `VERSION` 常量）。
+
 通过 SSH 连接 BananaOS 双屏掌机（Anbernic RG DS Plus，aarch64），实时抓取上下两块屏幕，合并成一张纵向拼接的 PNG，保存到本机 `Pictures\pocket` 目录。
 
 提供两个版本：
 
-- **GUI 版** `pocket_shot_gui.py`：带界面，可截图、预览、上下屏互换、打开保存目录。
+- **GUI 版** `pocket_shot_gui.py`：带界面，可截图、预览、上下屏互换、打开保存目录；SSH 密钥和保存目录均带「浏览…」按钮选择文件/文件夹。
 - **命令行版** `pocket_shot.py`：循环截图，回车再拍，`q` 退出。
 
 ## 工作原理

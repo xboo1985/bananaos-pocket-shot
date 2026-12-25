@@ -14,13 +14,14 @@ import zlib
 import threading
 import subprocess
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk, messagebox, filedialog
 
 import paramiko
 import numpy as np
 from PIL import Image, ImageTk, ImageDraw
 
 REMOTE_SCRIPT = "/tmp/pocket-shot-device-v3.py"
+VERSION = "1.1.0"
 
 # Separator band drawn between the top and bottom panels in the merged image.
 SEP_PX = 6
@@ -206,7 +207,7 @@ def capture(cfg, swap, ssh):
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("PocketShot 掌机双屏截图")
+        self.title(f"PocketShot v{VERSION} 掌机双屏截图")
         self.resizable(False, False)
         self.last_path = None
         self._photo = None
@@ -229,14 +230,18 @@ class App(tk.Tk):
         self.user.grid(row=0, column=3, padx=4, pady=3)
 
         ttk.Label(frm, text="SSH 密钥").grid(row=1, column=0, sticky="e", padx=4, pady=3)
-        self.key = ttk.Entry(frm, width=46)
+        self.key = ttk.Entry(frm, width=38)
         self.key.insert(0, self.cfg["key"])
-        self.key.grid(row=1, column=1, columnspan=3, sticky="w", padx=4, pady=3)
+        self.key.grid(row=1, column=1, columnspan=2, sticky="w", padx=4, pady=3)
+        ttk.Button(frm, text="浏览…", command=self.browse_key).grid(
+            row=1, column=3, padx=4, pady=3)
 
         ttk.Label(frm, text="保存目录").grid(row=2, column=0, sticky="e", padx=4, pady=3)
-        self.outdir = ttk.Entry(frm, width=46)
+        self.outdir = ttk.Entry(frm, width=38)
         self.outdir.insert(0, self.cfg["outdir"])
-        self.outdir.grid(row=2, column=1, columnspan=3, sticky="w", padx=4, pady=3)
+        self.outdir.grid(row=2, column=1, columnspan=2, sticky="w", padx=4, pady=3)
+        ttk.Button(frm, text="浏览…", command=self.browse_outdir).grid(
+            row=2, column=3, padx=4, pady=3)
 
         self.swap = tk.BooleanVar(value=False)
         ttk.Checkbutton(frm, text="上下屏互换", variable=self.swap).grid(
@@ -304,6 +309,22 @@ class App(tk.Tk):
         im.thumbnail((max_w, max_h), Image.LANCZOS)
         self._photo = ImageTk.PhotoImage(im)
         self.preview.config(image=self._photo, text="")
+
+    def browse_key(self):
+        cur = self.key.get().strip()
+        init_dir = os.path.dirname(cur) if cur and os.path.exists(cur) else os.path.expanduser("~")
+        path = filedialog.askopenfilename(title="选择 SSH 私钥文件", initialdir=init_dir)
+        if path:
+            self.key.delete(0, tk.END)
+            self.key.insert(0, path)
+
+    def browse_outdir(self):
+        cur = self.outdir.get().strip()
+        init_dir = cur if cur and os.path.isdir(cur) else os.path.expanduser("~")
+        path = filedialog.askdirectory(title="选择保存目录", initialdir=init_dir)
+        if path:
+            self.outdir.delete(0, tk.END)
+            self.outdir.insert(0, path)
 
     def open_folder(self):
         d = self.read_cfg()["outdir"]
