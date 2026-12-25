@@ -68,7 +68,7 @@ pyinstaller --onefile --windowed --name PocketShot-GUI pocket_shot_gui.py
 掌机 SSH 通道带宽较低（约 0.14 MB/s），因此：
 
 - 设备端抓帧后用 `zlib` 压缩像素数据，单条 `exec` 通道回传；首行 JSON 头记录每帧的 `tag / w / h / pitch / bpp / depth / clen`，其后按 `clen` 长度分帧发送压缩块。
-- 本地解压后解码为 RGB 并纵向拼接；SSH 连接在多次截图间复用，断线自动重连。
+- 本地解压后解码为 RGB 并纵向拼接，上下屏之间插入一条 6px 深色分隔带（带一条浅色中轴线），便于区分两块屏幕；SSH 连接在多次截图间复用，断线自动重连。
 - 实测两屏压缩后约几十～几百 KB，整次截图约 1～1.5 秒（原先未压缩直传 6MB 需 20 秒以上）。
 
 ## 帧格式（解码侧）

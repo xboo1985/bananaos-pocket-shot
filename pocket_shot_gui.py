@@ -18,9 +18,14 @@ from tkinter import ttk, messagebox
 
 import paramiko
 import numpy as np
-from PIL import Image, ImageTk
+from PIL import Image, ImageTk, ImageDraw
 
 REMOTE_SCRIPT = "/tmp/pocket-shot-device-v3.py"
+
+# Separator band drawn between the top and bottom panels in the merged image.
+SEP_PX = 6
+SEP_COLOR = (40, 40, 40)
+AXIS_COLOR = (230, 230, 230)
 
 DEFAULTS = dict(
     host="192.168.1.58",
@@ -179,13 +184,19 @@ def capture(cfg, swap, ssh):
         order = ["bottom", "top"]
     imgs = [tagged[t] for t in order if t in tagged]
 
+    n = len(imgs)
     W = max(im.width for im in imgs)
-    H = sum(im.height for im in imgs)
-    merged = Image.new("RGB", (W, H), (0, 0, 0))
+    H = sum(im.height for im in imgs) + SEP_PX * (n - 1)
+    merged = Image.new("RGB", (W, H), SEP_COLOR)
+    draw = ImageDraw.Draw(merged)
     y = 0
-    for im in imgs:
+    for i, im in enumerate(imgs):
         merged.paste(im, (0, y))
         y += im.height
+        if i < n - 1:
+            ax = y + SEP_PX // 2
+            draw.line([(0, ax), (W - 1, ax)], fill=AXIS_COLOR, width=1)
+            y += SEP_PX
 
     path = os.path.join(cfg["outdir"], f"pocket-{time.strftime('%Y%m%d-%H%M%S')}.png")
     merged.save(path, "PNG")

@@ -10,7 +10,7 @@ import zlib
 
 import paramiko
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 HOST = "192.168.1.58"
 PORT = 22
@@ -18,6 +18,11 @@ USER = "root"
 KEY = os.path.join(os.path.expanduser("~"), ".ssh", "banana_rgds_id_rsa")
 OUTDIR = os.path.join(os.path.expanduser("~"), "Pictures", "pocket")
 REMOTE_SCRIPT = "/tmp/pocket-shot-device-v3.py"
+
+# Separator band drawn between the top and bottom panels in the merged image.
+SEP_PX = 6
+SEP_COLOR = (40, 40, 40)
+AXIS_COLOR = (230, 230, 230)
 
 # Runs on the handheld. Mounts debugfs itself, reads active DRM framebuffers,
 # zlib-compresses pixels, emits a JSON header line then one blob per frame.
@@ -158,13 +163,19 @@ def capture_once(ssh):
     imgs = [tagged.get("top"), tagged.get("bottom")]
     imgs = [im for im in imgs if im is not None]
 
+    n = len(imgs)
     W = max(im.width for im in imgs)
-    H = sum(im.height for im in imgs)
-    canvas = Image.new("RGB", (W, H), (0, 0, 0))
+    H = sum(im.height for im in imgs) + SEP_PX * (n - 1)
+    canvas = Image.new("RGB", (W, H), SEP_COLOR)
+    draw = ImageDraw.Draw(canvas)
     y = 0
-    for im in imgs:
+    for i, im in enumerate(imgs):
         canvas.paste(im, (0, y))
         y += im.height
+        if i < n - 1:
+            ax = y + SEP_PX // 2
+            draw.line([(0, ax), (W - 1, ax)], fill=AXIS_COLOR, width=1)
+            y += SEP_PX
 
     stamp = time.strftime("%Y%m%d-%H%M%S")
     path = os.path.join(OUTDIR, f"pocket-{stamp}.png")
